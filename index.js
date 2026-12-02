@@ -8,22 +8,25 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 
 // ========================================
-// MIDDLEWARE
+// CORS CONFIGURATION
 // ========================================
 
-const allowedOrigins = [
+const normalizeOrigin = (origin) => String(origin).trim().replace(/\/+$/, "");
+
+const allowedOrigins = new Set([
   "http://localhost:5173",
   "http://127.0.0.1:5173",
   ...(process.env.FRONTEND_URL || "")
     .split(",")
-    .map((url) => url.trim())
+    .map(normalizeOrigin)
     .filter(Boolean),
-];
+]);
 
 app.use(
   cors({
     origin: (origin, callback) => {
-      if (!origin || allowedOrigins.includes(origin)) {
+      // Allow requests without an Origin header (e.g. server-to-server).
+      if (!origin || allowedOrigins.has(normalizeOrigin(origin))) {
         return callback(null, true);
       }
 
@@ -34,25 +37,82 @@ app.use(
   }),
 );
 
-app.use(express.json());
+app.use(express.json({ limit: "1mb" }));
 
 // ========================================
 // MONGODB CONFIGURATION
 // ========================================
 
-const uri = process.env.MONGODB_URI;
-
-if (!uri) {
-  console.error("MONGODB_URI is missing in .env file");
-  process.exit(1);
-}
-
-const client = new MongoClient(uri);
+let client;
+let dbConnectionPromise;
 
 let dishCollection;
 let sixcardCollection;
 let myAddedFoodCollection;
 let myOrderCollection;
+
+async function connectDB() {
+  // Reuse the existing database connection.
+  if (
+    dishCollection &&
+    sixcardCollection &&
+    myAddedFoodCollection &&
+    myOrderCollection
+  ) {
+    return;
+  }
+
+  const uri = process.env.MONGODB_URI;
+
+  if (!uri) {
+    throw new Error("MONGODB_URI environment variable is missing");
+  }
+
+  // Prevent multiple simultaneous connection attempts.
+  if (!dbConnectionPromise) {
+    dbConnectionPromise = (async () => {
+      try {
+        if (!client) {
+          client = new MongoClient(uri, {
+            serverSelectionTimeoutMS: 10000,
+          });
+        }
+
+        await client.connect();
+
+        const database = client.db("abrarsDine");
+
+        dishCollection = database.collection("dish");
+        sixcardCollection = database.collection("sixcard");
+        myAddedFoodCollection = database.collection("myAddedFood");
+        myOrderCollection = database.collection("myOrder");
+
+        console.log("MongoDB Connected Successfully!");
+      } catch (error) {
+        dishCollection = undefined;
+        sixcardCollection = undefined;
+        myAddedFoodCollection = undefined;
+        myOrderCollection = undefined;
+
+        if (client) {
+          try {
+            await client.close();
+          } catch (closeError) {
+            console.error("MongoDB close error:", closeError.message);
+          }
+        }
+
+        client = undefined;
+        throw error;
+      }
+    })().catch((error) => {
+      dbConnectionPromise = null;
+      throw error;
+    });
+  }
+
+  await dbConnectionPromise;
+}
 
 // ========================================
 // HELPER FUNCTIONS
@@ -65,15 +125,35 @@ const escapeRegex = (value) =>
   String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // ========================================
-// HOME ROUTE
+// HOME / HEALTH CHECK ROUTE
 // ========================================
 
 app.get("/", (req, res) => {
-  res.send("Abrar's Dine Server is Running!");
+  res.status(200).send("Abrar's Dine Server is Running!");
 });
 
 // ========================================
-// ALL FOOD - GET
+// DATABASE CONNECTION MIDDLEWARE
+// ========================================
+
+app.use(async (req, res, next) => {
+  try {
+    await connectDB();
+    next();
+  } catch (error) {
+    console.error("MongoDB connection error:", error.message);
+
+    if (!res.headersSent) {
+      res.status(503).send({
+        success: false,
+        message: "Database connection unavailable. Please try again later.",
+      });
+    }
+  }
+});
+
+// ========================================
+// GET ALL FOOD
 // ========================================
 
 app.get("/allfood", async (req, res) => {
@@ -82,7 +162,7 @@ app.get("/allfood", async (req, res) => {
 
     res.send(foods);
   } catch (error) {
-    console.error("All food error:", error);
+    console.error("All food error:", error.message);
 
     res.status(500).send({
       success: false,
@@ -92,7 +172,7 @@ app.get("/allfood", async (req, res) => {
 });
 
 // ========================================
-// FOOD BY ID OR CATEGORY
+// GET FOOD BY ID OR CATEGORY
 // ========================================
 
 app.get("/allfood/:param", async (req, res) => {
@@ -125,7 +205,7 @@ app.get("/allfood/:param", async (req, res) => {
 
     res.send(foods);
   } catch (error) {
-    console.error("Food search error:", error);
+    console.error("Food search error:", error.message);
 
     res.status(500).send({
       success: false,
@@ -135,7 +215,7 @@ app.get("/allfood/:param", async (req, res) => {
 });
 
 // ========================================
-// BANGLADESHI FOOD
+// GET BANGLADESHI FOOD
 // ========================================
 
 app.get("/bangladeshi", async (req, res) => {
@@ -151,7 +231,7 @@ app.get("/bangladeshi", async (req, res) => {
 
     res.send(foods);
   } catch (error) {
-    console.error("Bangladeshi food error:", error);
+    console.error("Bangladeshi food error:", error.message);
 
     res.status(500).send({
       success: false,
@@ -161,15 +241,16 @@ app.get("/bangladeshi", async (req, res) => {
 });
 
 // ========================================
-// SIX CARD
+// GET SIX CARDS
 // ========================================
 
 app.get("/sixcard", async (req, res) => {
   try {
     const cards = await sixcardCollection.find().toArray();
+
     res.send(cards);
   } catch (error) {
-    console.error("Six card error:", error);
+    console.error("Six card error:", error.message);
 
     res.status(500).send({
       success: false,
@@ -186,7 +267,12 @@ app.post("/allfood", async (req, res) => {
   try {
     const food = req.body;
 
-    if (!food || Object.keys(food).length === 0) {
+    if (
+      !food ||
+      typeof food !== "object" ||
+      Array.isArray(food) ||
+      Object.keys(food).length === 0
+    ) {
       return res.status(400).send({
         success: false,
         message: "Food information is required",
@@ -201,7 +287,7 @@ app.post("/allfood", async (req, res) => {
       insertedId: result.insertedId,
     });
   } catch (error) {
-    console.error("Add food error:", error);
+    console.error("Add food error:", error.message);
 
     res.status(500).send({
       success: false,
@@ -211,14 +297,19 @@ app.post("/allfood", async (req, res) => {
 });
 
 // ========================================
-// MY ADDED FOOD - POST
+// ADD FOOD TO MY ADDED FOOD COLLECTION
 // ========================================
 
 app.post("/myAddedFood", async (req, res) => {
   try {
     const food = req.body;
 
-    if (!food || Object.keys(food).length === 0) {
+    if (
+      !food ||
+      typeof food !== "object" ||
+      Array.isArray(food) ||
+      Object.keys(food).length === 0
+    ) {
       return res.status(400).send({
         success: false,
         message: "Food information is required",
@@ -233,7 +324,7 @@ app.post("/myAddedFood", async (req, res) => {
       insertedId: result.insertedId,
     });
   } catch (error) {
-    console.error("My added food POST error:", error);
+    console.error("My added food POST error:", error.message);
 
     res.status(500).send({
       success: false,
@@ -243,7 +334,7 @@ app.post("/myAddedFood", async (req, res) => {
 });
 
 // ========================================
-// MY ADDED FOOD - GET
+// GET MY ADDED FOOD
 // ========================================
 
 app.get("/myAddedFood", async (req, res) => {
@@ -255,7 +346,7 @@ app.get("/myAddedFood", async (req, res) => {
 
     res.send(foods);
   } catch (error) {
-    console.error("My added food GET error:", error);
+    console.error("My added food GET error:", error.message);
 
     res.status(500).send({
       success: false,
@@ -265,7 +356,7 @@ app.get("/myAddedFood", async (req, res) => {
 });
 
 // ========================================
-// UPDATE MY ADDED FOOD - GET
+// GET FOOD DETAILS FOR UPDATE
 // ========================================
 
 app.get("/updateFood/:id", async (req, res) => {
@@ -292,7 +383,7 @@ app.get("/updateFood/:id", async (req, res) => {
 
     res.send(food);
   } catch (error) {
-    console.error("Update food GET error:", error);
+    console.error("Update food GET error:", error.message);
 
     res.status(500).send({
       success: false,
@@ -302,12 +393,13 @@ app.get("/updateFood/:id", async (req, res) => {
 });
 
 // ========================================
-// UPDATE MY ADDED FOOD - PUT
+// UPDATE MY ADDED FOOD
 // ========================================
 
 app.put("/updateFood/:id", async (req, res) => {
   try {
     const { id } = req.params;
+    const body = req.body;
 
     if (!isValidId(id)) {
       return res.status(400).send({
@@ -316,7 +408,14 @@ app.put("/updateFood/:id", async (req, res) => {
       });
     }
 
-    const { _id, ...updatedFood } = req.body;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return res.status(400).send({
+        success: false,
+        message: "Valid update information is required",
+      });
+    }
+
+    const { _id, ...updatedFood } = body;
 
     if (Object.keys(updatedFood).length === 0) {
       return res.status(400).send({
@@ -343,7 +442,7 @@ app.put("/updateFood/:id", async (req, res) => {
       modifiedCount: result.modifiedCount,
     });
   } catch (error) {
-    console.error("Update food PUT error:", error);
+    console.error("Update food PUT error:", error.message);
 
     res.status(500).send({
       success: false,
@@ -353,7 +452,7 @@ app.put("/updateFood/:id", async (req, res) => {
 });
 
 // ========================================
-// FOOD PURCHASE - GET
+// GET FOOD PURCHASE DETAILS
 // ========================================
 
 app.get("/foodPurchase/:id", async (req, res) => {
@@ -380,7 +479,7 @@ app.get("/foodPurchase/:id", async (req, res) => {
 
     res.send(food);
   } catch (error) {
-    console.error("Purchase GET error:", error);
+    console.error("Purchase GET error:", error.message);
 
     res.status(500).send({
       success: false,
@@ -390,14 +489,14 @@ app.get("/foodPurchase/:id", async (req, res) => {
 });
 
 // ========================================
-// FOOD PURCHASE - POST
+// PLACE FOOD ORDER
 // ========================================
 
 app.post("/foodPurchase/:id", async (req, res) => {
   try {
     const { id } = req.params;
 
-    const { quantity, buyingDate, buyerName, buyerEmail } = req.body;
+    const { quantity, buyingDate, buyerName, buyerEmail } = req.body || {};
 
     if (!isValidId(id)) {
       return res.status(400).send({
@@ -407,7 +506,7 @@ app.post("/foodPurchase/:id", async (req, res) => {
     }
 
     if (
-      !Number.isFinite(Number(quantity)) ||
+      !Number.isInteger(Number(quantity)) ||
       Number(quantity) <= 0 ||
       !buyingDate ||
       !buyerName ||
@@ -452,7 +551,7 @@ app.post("/foodPurchase/:id", async (req, res) => {
       insertedId: result.insertedId,
     });
   } catch (error) {
-    console.error("Purchase POST error:", error);
+    console.error("Purchase POST error:", error.message);
 
     res.status(500).send({
       success: false,
@@ -462,7 +561,7 @@ app.post("/foodPurchase/:id", async (req, res) => {
 });
 
 // ========================================
-// MY ORDER - GET
+// GET MY ORDERS
 // ========================================
 
 app.get("/myOrder", async (req, res) => {
@@ -485,7 +584,7 @@ app.get("/myOrder", async (req, res) => {
 
     res.send(orders);
   } catch (error) {
-    console.error("My order GET error:", error);
+    console.error("My order GET error:", error.message);
 
     res.status(500).send({
       success: false,
@@ -495,13 +594,13 @@ app.get("/myOrder", async (req, res) => {
 });
 
 // ========================================
-// REPAIR OLD ORDER - PATCH
+// REPAIR OLD ORDER FOOD ID
 // ========================================
 
 app.patch("/myOrder/:id", async (req, res) => {
   try {
     const { id } = req.params;
-    const { foodId } = req.body;
+    const { foodId } = req.body || {};
 
     if (!isValidId(id) || !isValidId(foodId)) {
       return res.status(400).send({
@@ -543,7 +642,7 @@ app.patch("/myOrder/:id", async (req, res) => {
       modifiedCount: result.modifiedCount,
     });
   } catch (error) {
-    console.error("Repair order error:", error);
+    console.error("Repair order error:", error.message);
 
     res.status(500).send({
       success: false,
@@ -583,7 +682,7 @@ app.delete("/myOrder/:id", async (req, res) => {
       message: "Order deleted successfully",
     });
   } catch (error) {
-    console.error("Delete order error:", error);
+    console.error("Delete order error:", error.message);
 
     res.status(500).send({
       success: false,
@@ -593,14 +692,46 @@ app.delete("/myOrder/:id", async (req, res) => {
 });
 
 // ========================================
+// 404 - ROUTE NOT FOUND
+// ========================================
+
+app.use((req, res) => {
+  res.status(404).send({
+    success: false,
+    message: "API route not found",
+  });
+});
+
+// ========================================
 // GLOBAL ERROR HANDLER
 // ========================================
 
 app.use((error, req, res, next) => {
-  console.error("Server error:", error);
+  console.error("Server error:", error.message);
 
   if (res.headersSent) {
     return next(error);
+  }
+
+  if (error.message?.startsWith("CORS blocked:")) {
+    return res.status(403).send({
+      success: false,
+      message: "Access denied by CORS policy",
+    });
+  }
+
+  if (error.type === "entity.too.large") {
+    return res.status(413).send({
+      success: false,
+      message: "Request body is too large",
+    });
+  }
+
+  if (error instanceof SyntaxError && error.status === 400 && "body" in error) {
+    return res.status(400).send({
+      success: false,
+      message: "Invalid JSON request body",
+    });
   }
 
   res.status(500).send({
@@ -610,45 +741,58 @@ app.use((error, req, res, next) => {
 });
 
 // ========================================
-// START SERVER
+// LOCAL DEVELOPMENT SERVER
 // ========================================
 
-async function run() {
-  try {
-    await client.connect();
+let server;
 
-    console.log("MongoDB Connected Successfully!");
-
-    const database = client.db("abrarsDine");
-
-    dishCollection = database.collection("dish");
-    sixcardCollection = database.collection("sixcard");
-    myAddedFoodCollection = database.collection("myAddedFood");
-    myOrderCollection = database.collection("myOrder");
-
-    app.listen(PORT, () => {
-      console.log(`Abrar's Dine server running at http://localhost:${PORT}`);
+if (require.main === module) {
+  connectDB()
+    .then(() => {
+      server = app.listen(PORT, () => {
+        console.log(`Abrar's Dine server running at http://localhost:${PORT}`);
+      });
+    })
+    .catch((error) => {
+      console.error("Server startup error:", error.message);
+      process.exitCode = 1;
     });
-  } catch (error) {
-    console.error("Server startup error:", error);
-    process.exit(1);
-  }
+
+  // ========================================
+  // GRACEFUL SHUTDOWN
+  // ========================================
+
+  let isShuttingDown = false;
+
+  const shutdown = async () => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+
+    console.log("Shutting down server...");
+
+    try {
+      if (server) {
+        await new Promise((resolve) => {
+          server.close(resolve);
+        });
+      }
+
+      if (client) {
+        await client.close();
+        console.log("MongoDB connection closed.");
+      }
+    } catch (error) {
+      console.error("Shutdown error:", error.message);
+      process.exitCode = 1;
+    }
+  };
+
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
 }
 
-run();
-
 // ========================================
-// GRACEFUL SHUTDOWN
+// VERCEL SERVERLESS EXPORT
 // ========================================
 
-process.on("SIGINT", async () => {
-  console.log("Shutting down server...");
-  await client.close();
-  process.exit(0);
-});
-
-process.on("SIGTERM", async () => {
-  console.log("Shutting down server...");
-  await client.close();
-  process.exit(0);
-});
+module.exports = app;
