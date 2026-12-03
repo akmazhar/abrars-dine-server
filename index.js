@@ -25,7 +25,6 @@ const allowedOrigins = new Set([
 app.use(
   cors({
     origin: (origin, callback) => {
-      // Allow requests without an Origin header (e.g. server-to-server).
       if (!origin || allowedOrigins.has(normalizeOrigin(origin))) {
         return callback(null, true);
       }
@@ -45,6 +44,7 @@ app.use(express.json({ limit: "1mb" }));
 
 let client;
 let dbConnectionPromise;
+let db;
 
 let dishCollection;
 let sixcardCollection;
@@ -52,43 +52,46 @@ let myAddedFoodCollection;
 let myOrderCollection;
 
 async function connectDB() {
-  // Reuse the existing database connection.
   if (
+    db &&
     dishCollection &&
     sixcardCollection &&
     myAddedFoodCollection &&
     myOrderCollection
   ) {
-    return;
+    return db;
   }
 
-  const uri = process.env.MONGODB_URI;
-
-  if (!uri) {
-    throw new Error("MONGODB_URI environment variable is missing");
+  if (!process.env.MONGODB_URI) {
+    throw new Error("MONGODB_URI environment variable is missing.");
   }
 
-  // Prevent multiple simultaneous connection attempts.
   if (!dbConnectionPromise) {
     dbConnectionPromise = (async () => {
       try {
         if (!client) {
-          client = new MongoClient(uri, {
+          client = new MongoClient(process.env.MONGODB_URI, {
             serverSelectionTimeoutMS: 10000,
+            maxPoolSize: 10,
           });
         }
 
         await client.connect();
 
-        const database = client.db("abrarsDine");
+        db = client.db("abrarsDine");
 
-        dishCollection = database.collection("dish");
-        sixcardCollection = database.collection("sixcard");
-        myAddedFoodCollection = database.collection("myAddedFood");
-        myOrderCollection = database.collection("myOrder");
+        dishCollection = db.collection("dish");
+        sixcardCollection = db.collection("sixcard");
+        myAddedFoodCollection = db.collection("myAddedFood");
+        myOrderCollection = db.collection("myOrder");
 
         console.log("MongoDB Connected Successfully!");
+
+        return db;
       } catch (error) {
+        console.error("MongoDB Connection Error:", error.message);
+
+        db = undefined;
         dishCollection = undefined;
         sixcardCollection = undefined;
         myAddedFoodCollection = undefined;
@@ -98,11 +101,12 @@ async function connectDB() {
           try {
             await client.close();
           } catch (closeError) {
-            console.error("MongoDB close error:", closeError.message);
+            console.error("MongoDB Close Error:", closeError.message);
           }
         }
 
         client = undefined;
+
         throw error;
       }
     })().catch((error) => {
@@ -112,6 +116,8 @@ async function connectDB() {
   }
 
   await dbConnectionPromise;
+
+  return db;
 }
 
 // ========================================
@@ -124,8 +130,17 @@ const isValidId = (id) =>
 const escapeRegex = (value) =>
   String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+const isValidObject = (value) =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+const sendError = (res, status, message) =>
+  res.status(status).send({
+    success: false,
+    message,
+  });
+
 // ========================================
-// HOME / HEALTH CHECK ROUTE
+// HOME / HEALTH CHECK
 // ========================================
 
 app.get("/", (req, res) => {
@@ -133,7 +148,7 @@ app.get("/", (req, res) => {
 });
 
 // ========================================
-// DATABASE CONNECTION MIDDLEWARE
+// DATABASE MIDDLEWARE
 // ========================================
 
 app.use(async (req, res, next) => {
@@ -141,14 +156,13 @@ app.use(async (req, res, next) => {
     await connectDB();
     next();
   } catch (error) {
-    console.error("MongoDB connection error:", error.message);
+    console.error("Database Middleware Error:", error.message);
 
-    if (!res.headersSent) {
-      res.status(503).send({
-        success: false,
-        message: "Database connection unavailable. Please try again later.",
-      });
-    }
+    return sendError(
+      res,
+      503,
+      "Database connection unavailable. Please try again later.",
+    );
   }
 });
 
@@ -162,12 +176,8 @@ app.get("/allfood", async (req, res) => {
 
     res.send(foods);
   } catch (error) {
-    console.error("All food error:", error.message);
-
-    res.status(500).send({
-      success: false,
-      message: "Failed to load food items",
-    });
+    console.error("All Food Error:", error.message);
+    sendError(res, 500, "Failed to load food items.");
   }
 });
 
@@ -185,10 +195,7 @@ app.get("/allfood/:param", async (req, res) => {
       });
 
       if (!food) {
-        return res.status(404).send({
-          success: false,
-          message: "Food not found",
-        });
+        return sendError(res, 404, "Food not found.");
       }
 
       return res.send(food);
@@ -201,16 +208,13 @@ app.get("/allfood/:param", async (req, res) => {
           $options: "i",
         },
       })
+      .sort({ _id: -1 })
       .toArray();
 
     res.send(foods);
   } catch (error) {
-    console.error("Food search error:", error.message);
-
-    res.status(500).send({
-      success: false,
-      message: "Failed to load food",
-    });
+    console.error("Food Search Error:", error.message);
+    sendError(res, 500, "Failed to load food.");
   }
 });
 
@@ -227,16 +231,13 @@ app.get("/bangladeshi", async (req, res) => {
           $options: "i",
         },
       })
+      .sort({ _id: -1 })
       .toArray();
 
     res.send(foods);
   } catch (error) {
-    console.error("Bangladeshi food error:", error.message);
-
-    res.status(500).send({
-      success: false,
-      message: "Failed to load Bangladeshi food",
-    });
+    console.error("Bangladeshi Food Error:", error.message);
+    sendError(res, 500, "Failed to load Bangladeshi food.");
   }
 });
 
@@ -250,86 +251,58 @@ app.get("/sixcard", async (req, res) => {
 
     res.send(cards);
   } catch (error) {
-    console.error("Six card error:", error.message);
-
-    res.status(500).send({
-      success: false,
-      message: "Failed to load cards",
-    });
+    console.error("Six Card Error:", error.message);
+    sendError(res, 500, "Failed to load cards.");
   }
 });
 
 // ========================================
-// ADD FOOD TO MAIN DISH COLLECTION
+// ADD FOOD TO MAIN COLLECTION
 // ========================================
 
 app.post("/allfood", async (req, res) => {
   try {
     const food = req.body;
 
-    if (
-      !food ||
-      typeof food !== "object" ||
-      Array.isArray(food) ||
-      Object.keys(food).length === 0
-    ) {
-      return res.status(400).send({
-        success: false,
-        message: "Food information is required",
-      });
+    if (!isValidObject(food) || Object.keys(food).length === 0) {
+      return sendError(res, 400, "Valid food information is required.");
     }
 
     const result = await dishCollection.insertOne(food);
 
     res.status(201).send({
       success: true,
-      message: "Food added successfully",
+      message: "Food added successfully.",
       insertedId: result.insertedId,
     });
   } catch (error) {
-    console.error("Add food error:", error.message);
-
-    res.status(500).send({
-      success: false,
-      message: "Failed to add food",
-    });
+    console.error("Add Food Error:", error.message);
+    sendError(res, 500, "Failed to add food.");
   }
 });
 
 // ========================================
-// ADD FOOD TO MY ADDED FOOD COLLECTION
+// ADD FOOD TO MY ADDED FOOD
 // ========================================
 
 app.post("/myAddedFood", async (req, res) => {
   try {
     const food = req.body;
 
-    if (
-      !food ||
-      typeof food !== "object" ||
-      Array.isArray(food) ||
-      Object.keys(food).length === 0
-    ) {
-      return res.status(400).send({
-        success: false,
-        message: "Food information is required",
-      });
+    if (!isValidObject(food) || Object.keys(food).length === 0) {
+      return sendError(res, 400, "Valid food information is required.");
     }
 
     const result = await myAddedFoodCollection.insertOne(food);
 
     res.status(201).send({
       success: true,
-      message: "Food added successfully",
+      message: "Food added successfully.",
       insertedId: result.insertedId,
     });
   } catch (error) {
-    console.error("My added food POST error:", error.message);
-
-    res.status(500).send({
-      success: false,
-      message: "Failed to add food",
-    });
+    console.error("My Added Food POST Error:", error.message);
+    sendError(res, 500, "Failed to add food.");
   }
 });
 
@@ -346,12 +319,35 @@ app.get("/myAddedFood", async (req, res) => {
 
     res.send(foods);
   } catch (error) {
-    console.error("My added food GET error:", error.message);
+    console.error("My Added Food GET Error:", error.message);
+    sendError(res, 500, "Failed to load added foods.");
+  }
+});
 
-    res.status(500).send({
-      success: false,
-      message: "Failed to load added foods",
+// ========================================
+// GET MY ADDED FOOD BY ID
+// ========================================
+
+app.get("/myAddedFood/:id", async (req, res) => {
+  try {
+    const { id } = req.params;
+
+    if (!isValidId(id)) {
+      return sendError(res, 400, "Invalid food ID.");
+    }
+
+    const food = await myAddedFoodCollection.findOne({
+      _id: new ObjectId(id),
     });
+
+    if (!food) {
+      return sendError(res, 404, "Food not found.");
+    }
+
+    res.send(food);
+  } catch (error) {
+    console.error("My Added Food Details Error:", error.message);
+    sendError(res, 500, "Failed to load food details.");
   }
 });
 
@@ -364,10 +360,7 @@ app.get("/updateFood/:id", async (req, res) => {
     const { id } = req.params;
 
     if (!isValidId(id)) {
-      return res.status(400).send({
-        success: false,
-        message: "Invalid food ID",
-      });
+      return sendError(res, 400, "Invalid food ID.");
     }
 
     const food = await myAddedFoodCollection.findOne({
@@ -375,20 +368,13 @@ app.get("/updateFood/:id", async (req, res) => {
     });
 
     if (!food) {
-      return res.status(404).send({
-        success: false,
-        message: "Food not found in My Added Food collection",
-      });
+      return sendError(res, 404, "Food not found in My Added Food collection.");
     }
 
     res.send(food);
   } catch (error) {
-    console.error("Update food GET error:", error.message);
-
-    res.status(500).send({
-      success: false,
-      message: "Failed to load food details",
-    });
+    console.error("Update Food GET Error:", error.message);
+    sendError(res, 500, "Failed to load food details.");
   }
 });
 
@@ -402,52 +388,56 @@ app.put("/updateFood/:id", async (req, res) => {
     const body = req.body;
 
     if (!isValidId(id)) {
-      return res.status(400).send({
-        success: false,
-        message: "Invalid food ID",
-      });
+      return sendError(res, 400, "Invalid food ID.");
     }
 
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
-      return res.status(400).send({
-        success: false,
-        message: "Valid update information is required",
-      });
+    if (!isValidObject(body)) {
+      return sendError(res, 400, "Valid update information is required.");
     }
 
     const { _id, ...updatedFood } = body;
 
-    if (Object.keys(updatedFood).length === 0) {
-      return res.status(400).send({
-        success: false,
-        message: "Update information is required",
-      });
+    const allowedFields = [
+      "name",
+      "category",
+      "price",
+      "origin",
+      "image",
+      "description",
+      "quantity",
+      "email",
+    ];
+
+    const safeUpdate = {};
+
+    allowedFields.forEach((field) => {
+      if (Object.prototype.hasOwnProperty.call(updatedFood, field)) {
+        safeUpdate[field] = updatedFood[field];
+      }
+    });
+
+    if (Object.keys(safeUpdate).length === 0) {
+      return sendError(res, 400, "No valid update fields provided.");
     }
 
     const result = await myAddedFoodCollection.updateOne(
       { _id: new ObjectId(id) },
-      { $set: updatedFood },
+      { $set: safeUpdate },
     );
 
     if (result.matchedCount === 0) {
-      return res.status(404).send({
-        success: false,
-        message: "Food not found",
-      });
+      return sendError(res, 404, "Food not found.");
     }
 
     res.send({
       success: true,
-      message: "Food updated successfully",
+      message: "Food updated successfully.",
+      matchedCount: result.matchedCount,
       modifiedCount: result.modifiedCount,
     });
   } catch (error) {
-    console.error("Update food PUT error:", error.message);
-
-    res.status(500).send({
-      success: false,
-      message: "Failed to update food",
-    });
+    console.error("Update Food PUT Error:", error.message);
+    sendError(res, 500, "Failed to update food.");
   }
 });
 
@@ -460,10 +450,7 @@ app.get("/foodPurchase/:id", async (req, res) => {
     const { id } = req.params;
 
     if (!isValidId(id)) {
-      return res.status(400).send({
-        success: false,
-        message: "Invalid food ID",
-      });
+      return sendError(res, 400, "Invalid food ID.");
     }
 
     const food = await dishCollection.findOne({
@@ -471,20 +458,13 @@ app.get("/foodPurchase/:id", async (req, res) => {
     });
 
     if (!food) {
-      return res.status(404).send({
-        success: false,
-        message: "Food not found",
-      });
+      return sendError(res, 404, "Food not found.");
     }
 
     res.send(food);
   } catch (error) {
-    console.error("Purchase GET error:", error.message);
-
-    res.status(500).send({
-      success: false,
-      message: "Failed to load purchase details",
-    });
+    console.error("Purchase GET Error:", error.message);
+    sendError(res, 500, "Failed to load purchase details.");
   }
 });
 
@@ -499,23 +479,22 @@ app.post("/foodPurchase/:id", async (req, res) => {
     const { quantity, buyingDate, buyerName, buyerEmail } = req.body || {};
 
     if (!isValidId(id)) {
-      return res.status(400).send({
-        success: false,
-        message: "Invalid food ID",
-      });
+      return sendError(res, 400, "Invalid food ID.");
     }
 
+    const parsedQuantity = Number(quantity);
+
     if (
-      !Number.isInteger(Number(quantity)) ||
-      Number(quantity) <= 0 ||
-      !buyingDate ||
-      !buyerName ||
-      !buyerEmail
+      !Number.isSafeInteger(parsedQuantity) ||
+      parsedQuantity <= 0 ||
+      typeof buyingDate !== "string" ||
+      !buyingDate.trim() ||
+      typeof buyerName !== "string" ||
+      !buyerName.trim() ||
+      typeof buyerEmail !== "string" ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(buyerEmail.trim())
     ) {
-      return res.status(400).send({
-        success: false,
-        message: "Please provide all required purchase information",
-      });
+      return sendError(res, 400, "Please provide valid purchase information.");
     }
 
     const food = await dishCollection.findOne({
@@ -523,10 +502,7 @@ app.post("/foodPurchase/:id", async (req, res) => {
     });
 
     if (!food) {
-      return res.status(404).send({
-        success: false,
-        message: "Food not found",
-      });
+      return sendError(res, 404, "Food not found.");
     }
 
     const order = {
@@ -536,10 +512,10 @@ app.post("/foodPurchase/:id", async (req, res) => {
       category: food.category,
       origin: food.origin,
       price: food.price,
-      quantity: Number(quantity),
-      buyingDate,
-      buyerName: String(buyerName).trim(),
-      buyerEmail: String(buyerEmail).toLowerCase().trim(),
+      quantity: parsedQuantity,
+      buyingDate: buyingDate.trim(),
+      buyerName: buyerName.trim(),
+      buyerEmail: buyerEmail.trim().toLowerCase(),
       createdAt: new Date(),
     };
 
@@ -547,16 +523,12 @@ app.post("/foodPurchase/:id", async (req, res) => {
 
     res.status(201).send({
       success: true,
-      message: "Purchase completed successfully",
+      message: "Purchase completed successfully.",
       insertedId: result.insertedId,
     });
   } catch (error) {
-    console.error("Purchase POST error:", error.message);
-
-    res.status(500).send({
-      success: false,
-      message: "Purchase failed",
-    });
+    console.error("Purchase POST Error:", error.message);
+    sendError(res, 500, "Purchase failed.");
   }
 });
 
@@ -584,12 +556,8 @@ app.get("/myOrder", async (req, res) => {
 
     res.send(orders);
   } catch (error) {
-    console.error("My order GET error:", error.message);
-
-    res.status(500).send({
-      success: false,
-      message: "Failed to load orders",
-    });
+    console.error("My Order GET Error:", error.message);
+    sendError(res, 500, "Failed to load orders.");
   }
 });
 
@@ -603,10 +571,7 @@ app.patch("/myOrder/:id", async (req, res) => {
     const { foodId } = req.body || {};
 
     if (!isValidId(id) || !isValidId(foodId)) {
-      return res.status(400).send({
-        success: false,
-        message: "Invalid order ID or food ID",
-      });
+      return sendError(res, 400, "Invalid order ID or food ID.");
     }
 
     const food = await dishCollection.findOne({
@@ -614,10 +579,7 @@ app.patch("/myOrder/:id", async (req, res) => {
     });
 
     if (!food) {
-      return res.status(404).send({
-        success: false,
-        message: "Original food not found",
-      });
+      return sendError(res, 404, "Original food not found.");
     }
 
     const result = await myOrderCollection.updateOne(
@@ -630,24 +592,17 @@ app.patch("/myOrder/:id", async (req, res) => {
     );
 
     if (result.matchedCount === 0) {
-      return res.status(404).send({
-        success: false,
-        message: "Order not found",
-      });
+      return sendError(res, 404, "Order not found.");
     }
 
     res.send({
       success: true,
-      message: "Food ID saved successfully",
+      message: "Food ID saved successfully.",
       modifiedCount: result.modifiedCount,
     });
   } catch (error) {
-    console.error("Repair order error:", error.message);
-
-    res.status(500).send({
-      success: false,
-      message: "Failed to update order",
-    });
+    console.error("Repair Order Error:", error.message);
+    sendError(res, 500, "Failed to update order.");
   }
 });
 
@@ -660,10 +615,7 @@ app.delete("/myOrder/:id", async (req, res) => {
     const { id } = req.params;
 
     if (!isValidId(id)) {
-      return res.status(400).send({
-        success: false,
-        message: "Invalid order ID",
-      });
+      return sendError(res, 400, "Invalid order ID.");
     }
 
     const result = await myOrderCollection.deleteOne({
@@ -671,35 +623,25 @@ app.delete("/myOrder/:id", async (req, res) => {
     });
 
     if (result.deletedCount === 0) {
-      return res.status(404).send({
-        success: false,
-        message: "Order not found",
-      });
+      return sendError(res, 404, "Order not found.");
     }
 
     res.send({
       success: true,
-      message: "Order deleted successfully",
+      message: "Order deleted successfully.",
     });
   } catch (error) {
-    console.error("Delete order error:", error.message);
-
-    res.status(500).send({
-      success: false,
-      message: "Failed to delete order",
-    });
+    console.error("Delete Order Error:", error.message);
+    sendError(res, 500, "Failed to delete order.");
   }
 });
 
 // ========================================
-// 404 - ROUTE NOT FOUND
+// 404 ROUTE
 // ========================================
 
 app.use((req, res) => {
-  res.status(404).send({
-    success: false,
-    message: "API route not found",
-  });
+  sendError(res, 404, "API route not found.");
 });
 
 // ========================================
@@ -707,37 +649,25 @@ app.use((req, res) => {
 // ========================================
 
 app.use((error, req, res, next) => {
-  console.error("Server error:", error.message);
+  console.error("Server Error:", error.message);
 
   if (res.headersSent) {
     return next(error);
   }
 
   if (error.message?.startsWith("CORS blocked:")) {
-    return res.status(403).send({
-      success: false,
-      message: "Access denied by CORS policy",
-    });
+    return sendError(res, 403, "Access denied by CORS policy.");
   }
 
   if (error.type === "entity.too.large") {
-    return res.status(413).send({
-      success: false,
-      message: "Request body is too large",
-    });
+    return sendError(res, 413, "Request body is too large.");
   }
 
   if (error instanceof SyntaxError && error.status === 400 && "body" in error) {
-    return res.status(400).send({
-      success: false,
-      message: "Invalid JSON request body",
-    });
+    return sendError(res, 400, "Invalid JSON request body.");
   }
 
-  res.status(500).send({
-    success: false,
-    message: "Internal server error",
-  });
+  sendError(res, 500, "Internal server error.");
 });
 
 // ========================================
@@ -754,18 +684,16 @@ if (require.main === module) {
       });
     })
     .catch((error) => {
-      console.error("Server startup error:", error.message);
+      console.error("Server Startup Error:", error.message);
       process.exitCode = 1;
     });
 
-  // ========================================
-  // GRACEFUL SHUTDOWN
-  // ========================================
-
+  // Graceful shutdown
   let isShuttingDown = false;
 
   const shutdown = async () => {
     if (isShuttingDown) return;
+
     isShuttingDown = true;
 
     console.log("Shutting down server...");
@@ -782,7 +710,7 @@ if (require.main === module) {
         console.log("MongoDB connection closed.");
       }
     } catch (error) {
-      console.error("Shutdown error:", error.message);
+      console.error("Shutdown Error:", error.message);
       process.exitCode = 1;
     }
   };
